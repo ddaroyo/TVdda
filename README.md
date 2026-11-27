@@ -1,0 +1,29 @@
+# TVdda (실시간 TV & 라디오 웹앱)
+
+별도 앱 설치 없이 웹 브라우저 및 홈 화면 웹앱(PWA)으로 국내 지상파·케이블 TV 및 라디오를 실시간 시청할 수 있는 경량 스트리밍 웹앱입니다.  
+**iPad 1세대(iOS 5.1.1 Safari)**부터 최신 **iOS / iPadOS / Android / PC**까지 전 기기에서 원활하게 동작하도록 설계되었습니다.
+
+## 주요 특징
+
+1. **실시간 국내 TV & 라디오 35개 채널 지원**
+   - **지상파**: KBS 1TV, KBS 2TV, MBC TV, SBS TV, EBS 1TV, EBS 2TV
+   - **보도/시사**: KBS 뉴스24, SBS Biz
+   - **드라마/예능/교양**: KBS 드라마/Joy/Story/Life/Kids/World, MBC 드라마넷/에브리원/M/ON, SBS Plus/funE/Life, EBS Kids
+   - **스포츠**: SBS Sports, SBS Golf, SBS Golf 2
+   - **라디오**: KBS 1라디오/해피FM/Cool FM, MBC 표준FM/FM4U/올댓뮤직, SBS 파워FM/러브FM/고릴라디오M, EBS FM
+2. **iPad 1세대 (iOS 5.1.1 Safari) 완벽 호환**
+   - **실시간 HLS 리라이트 프록시 (`/api/hls/...`)**: 구형 기기의 TLS 1.0 차단 및 HTTPS Mixed Content 문제를 해결하기 위해 `m3u8` 플레이리스트, 하위 청크리스트, `.ts`/`.aac` 미디어 세그먼트, `AES-128` 암호화 키 전체를 서버가 중계합니다.
+   - **A4 칩 하드웨어 디코더 최적화**: 구형 iPad 접속 감지 시 H.264 High Profile Level 4.0 대신 `Main/Baseline Profile Level 3.1` 스트림을 자동 선택합니다.
+   - **순수 ES5 JavaScript & 클래식 레이아웃**: 최신 Flexbox/CSS 변수 미지원 구형 WebKit(Safari 5.1)에서도 깨짐 없는 반응형 UI와 터치 관성 스크롤을 제공합니다.
+3. **초경량 무의존성 백엔드**
+   - 외부 Python 패키지 설치 없이 표준 라이브러리(`ThreadingHTTPServer`)만으로 동작하며 Docker 컨테이너(`python:3.12-alpine`) 및 QNAP NAS에 즉시 배포 가능합니다.
+
+## 실행 및 배포 방법
+
+```bash
+# 로컬 직접 실행 (기본 포트: 8080)
+python3 server.py
+
+# Docker / NAS 배포 실행
+docker compose up -d --build
+```

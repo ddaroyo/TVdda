@@ -1,0 +1,22 @@
+{
+  "name": "TVdda - 실시간 TV",
+  "short_name": "TVdda",
+  "description": "실시간 지상파 및 케이블 TV 무료 시청 웹앱",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
