@@ -13,7 +13,9 @@
    - **라디오**: KBS 1라디오/해피FM/Cool FM, MBC 표준FM/FM4U/올댓뮤직, SBS 파워FM/러브FM/고릴라디오M, EBS FM
 2. **iPad 1세대 (iOS 5.1.1 Safari) 완벽 호환**
    - **실시간 HLS 리라이트 프록시 (`/api/hls/...`)**: 구형 기기의 TLS 1.0 차단 및 HTTPS Mixed Content 문제를 해결하기 위해 `m3u8` 플레이리스트, 하위 청크리스트, `.ts`/`.aac` 미디어 세그먼트, `AES-128` 암호화 키 전체를 서버가 중계합니다.
-   - **A4 칩 하드웨어 디코더 최적화**: 구형 iPad 접속 감지 시 H.264 High Profile Level 4.0 대신 `Main/Baseline Profile Level 3.1` 스트림을 자동 선택합니다.
+   - **기기 세대별 코덱 자동 최적화**:
+     - **iPad 1세대 (iOS 5.1.1 / A4 칩)**: H.264 디코더 한계에 맞춰 `Main/Baseline Profile Level 3.1` 스트림 자동 선택 (`iPad 1 호환` 모드)
+     - **iPad mini 1세대 / iPad 2~4세대 (iOS 6~10 / A5 칩 이상)**: 경량 UI 및 서버 프록시는 유지하면서 **720p HD 고화질 본방송** 스트림 제공 (`iPad HD 호환` 모드)
    - **순수 ES5 JavaScript & 클래식 레이아웃**: 최신 Flexbox/CSS 변수 미지원 구형 WebKit(Safari 5.1)에서도 깨짐 없는 반응형 UI와 터치 관성 스크롤을 제공합니다.
 3. **초경량 무의존성 백엔드**
    - 외부 Python 패키지 설치 없이 표준 라이브러리(`ThreadingHTTPServer`)만으로 동작하며 Docker 컨테이너(`python:3.12-alpine`) 및 QNAP NAS에 즉시 배포 가능합니다.

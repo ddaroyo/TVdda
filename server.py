@@ -83,18 +83,29 @@ class StreamUnavailableError(Exception):
     pass
 
 
-def is_legacy_ios(user_agent):
+def get_ios_major_version(user_agent):
     if not user_agent:
-        return False
-    # Match iOS 3~9 on iPad/iPhone/iPod (e.g., "CPU OS 5_1_1 like Mac OS X")
+        return None
+    # Match iOS version on iPad/iPhone/iPod (e.g., "CPU OS 5_1_1 like Mac OS X", "CPU OS 9_3_5 like Mac OS X")
     m = re.search(r"(?:CPU(?: iPhone)? OS|iPhone OS)\s+(\d+)_", user_agent)
     if m:
         try:
-            major = int(m.group(1))
-            return major <= 9
+            return int(m.group(1))
         except ValueError:
             pass
-    return False
+    return None
+
+
+def is_legacy_ios(user_agent):
+    major = get_ios_major_version(user_agent)
+    return major is not None and major <= 10
+
+
+def is_low_codec_device(user_agent):
+    # iPad 1st Gen / iPhone 4 / iPod touch 4th Gen (A4 chip, max iOS 5.1.1~6)
+    # Only supports up to H.264 Level 3.1 smoothly; iPad mini 1 / iPad 2+ (A5+, iOS 8~9) supports High Profile HD!
+    major = get_ios_major_version(user_agent)
+    return major is not None and major <= 5
 
 
 def is_allowed_proxy_url(url):
@@ -325,10 +336,11 @@ class TVwaHandler(SimpleHTTPRequestHandler):
             ch_id = query.get("id", [""])[0]
             mode = query.get("mode", ["proxy"])[0]
             ua = self.headers.get("User-Agent", "")
-            legacy = (query.get("legacy", [""])[0] == "1") or is_legacy_ios(ua)
+            legacy_ios = is_legacy_ios(ua)
+            low_codec = (query.get("lowcodec", [""])[0] == "1") or is_low_codec_device(ua)
 
             try:
-                raw_url = resolve_stream(ch_id, legacy=legacy)
+                raw_url = resolve_stream(ch_id, legacy=low_codec)
                 if not raw_url:
                     self.send_json(404, {"status": "error", "message": "존재하지 않는 채널입니다."})
                     return
@@ -341,7 +353,8 @@ class TVwaHandler(SimpleHTTPRequestHandler):
                         "channelId": ch_id,
                         "url": final_url,
                         "rawUrl": raw_url,
-                        "legacy": legacy,
+                        "legacy": legacy_ios,
+                        "lowCodec": low_codec,
                     },
                 )
             except StreamUnavailableError as e:
