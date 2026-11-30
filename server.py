@@ -37,17 +37,19 @@ ALLOWED_HOST_SUFFIXES = (
 )
 
 # Transcoding presets tailored for legacy iPad 1 (A4, 256MB RAM, H.264 Baseline L3.0) & low-bandwidth devices
+# Note: Heights are 16-pixel macroblock aligned (272, 360). vaapi_level is 30 (= Level 3.0, level_idc=30).
 TRANSCODE_PROFILES = {
     "270p": {
         "width": 480,
-        "height": 270,
+        "height": 272,
         "fps": 24,
         "gop": 48,
         "vb": "320k",
         "maxrate": "380k",
         "bufsize": "640k",
         "ab": "48k",
-        "level": "3.0",
+        "vaapi_level": "30",
+        "x264_level": "3.0",
         "label": "초경량 270p",
     },
     "360p": {
@@ -59,13 +61,14 @@ TRANSCODE_PROFILES = {
         "maxrate": "620k",
         "bufsize": "1000k",
         "ab": "64k",
-        "level": "3.0",
+        "vaapi_level": "30",
+        "x264_level": "3.0",
         "label": "경량 360p",
     },
 }
 
 MAX_TRANSCODE_SESSIONS = int(os.environ.get("MAX_TRANSCODE_SESSIONS", "2"))
-SESSION_IDLE_TIMEOUT = int(os.environ.get("SESSION_IDLE_TIMEOUT", "25"))
+SESSION_IDLE_TIMEOUT = int(os.environ.get("SESSION_IDLE_TIMEOUT", "35"))
 
 CHANNELS = [
     # 지상파
@@ -409,8 +412,9 @@ class TranscodeSession:
                 "-r", str(prof["fps"]),
                 "-g", str(prof["gop"]),
                 "-c:v", "h264_vaapi",
+                "-aud", "1",
                 "-profile:v", "constrained_baseline",
-                "-level", prof["level"],
+                "-level", prof["vaapi_level"],
                 "-b:v", prof["vb"],
                 "-maxrate", prof["maxrate"],
                 "-bufsize", prof["bufsize"],
@@ -424,13 +428,16 @@ class TranscodeSession:
                 "-preset", "ultrafast",
                 "-tune", "zerolatency",
                 "-profile:v", "baseline",
-                "-level", prof["level"],
+                "-level", prof["x264_level"],
+                "-x264-params", "aud=1",
                 "-b:v", prof["vb"],
                 "-maxrate", prof["maxrate"],
                 "-bufsize", prof["bufsize"],
             ]
 
         seg_pattern = os.path.join(self.work_dir, "seg_%05d.ts")
+        # IMPORTANT: Do NOT pass independent_segments here — that forces #EXT-X-VERSION:6,
+        # which iOS 5~9 Safari / legacy QuickTime HLS parsers reject (must be #EXT-X-VERSION:3)!
         cmd += [
             "-c:a", "aac",
             "-b:a", prof["ab"],
@@ -439,12 +446,24 @@ class TranscodeSession:
             "-f", "hls",
             "-hls_time", "2",
             "-hls_list_size", "6",
-            "-hls_delete_threshold", "2",
-            "-hls_flags", "delete_segments+independent_segments+temp_file",
+            "-hls_delete_threshold", "3",
+            "-hls_flags", "delete_segments+temp_file",
             "-hls_segment_filename", seg_pattern,
             self.playlist_path,
         ]
         return cmd
+
+    def _playlist_ready(self):
+        if not os.path.exists(self.playlist_path):
+            return False
+        try:
+            with open(self.playlist_path, "r", encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+            # Wait for at least 2 segments in live m3u8 so Apple native HLS starts playing immediately without stalling
+            segs = [ln for ln in txt.splitlines() if ln.strip() and not ln.startswith("#")]
+            return len(segs) >= 2
+        except Exception:
+            return False
 
     def start(self, input_url):
         with self.lock:
@@ -461,10 +480,10 @@ class TranscodeSession:
             self.started_at = time.time()
             self.touch()
 
-        # Wait up to 8.5s for first HLS segment & playlist to be ready
-        deadline = time.time() + 8.5
+        # Wait up to 9.5s for initial 2 HLS segments to be ready
+        deadline = time.time() + 9.5
         while time.time() < deadline:
-            if os.path.exists(self.playlist_path) and os.path.getsize(self.playlist_path) > 40:
+            if self._playlist_ready():
                 return True
             if self.proc.poll() is not None:
                 # If VAAPI failed on a particular stream format, fall back to CPU libx264 once
@@ -473,7 +492,7 @@ class TranscodeSession:
                     return self.start(input_url)
                 return False
             time.sleep(0.15)
-        return os.path.exists(self.playlist_path)
+        return os.path.exists(self.playlist_path) and os.path.getsize(self.playlist_path) > 40
 
     def _cleanup_files(self):
         if os.path.exists(self.work_dir):
@@ -592,7 +611,7 @@ class TVwaHandler(SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         if args and isinstance(args[0], str):
             req_line = args[0]
-            if "/api/hls/seg.ts" in req_line or "/api/tc/" in req_line:
+            if "/api/hls/seg.ts" in req_line:
                 return
         super().log_message(fmt, *args)
 

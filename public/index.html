@@ -655,24 +655,29 @@
       overlayPlayBtn.className = showPlayButton ? 'overlay-btn' : 'overlay-btn hidden';
     }
 
+    var isSwitching = false;
+
     // Bind persistent media events once (avoids listener leaks on channel switch)
     player.addEventListener('playing', function() {
+      isSwitching = false;
       if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
       setOverlay(false);
     }, false);
 
     player.addEventListener('canplay', function() {
+      isSwitching = false;
       if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
       setOverlay(false);
     }, false);
 
     player.addEventListener('loadedmetadata', function() {
+      isSwitching = false;
       if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
       setOverlay(false);
     }, false);
 
     player.addEventListener('error', function() {
-      if (!currentChannel) return;
+      if (!currentChannel || isSwitching) return;
       if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
       var errDetail = '이 기기에서 지원하지 않는 영상 코덱(HD High Profile)이거나 방송 신호가 불안정합니다.';
       if (player.error && player.error.code === 3) {
@@ -792,6 +797,7 @@
       activeReqId += 1;
       var reqId = activeReqId;
       currentChannel = ch;
+      isSwitching = true;
 
       document.getElementById('currChannelName').innerHTML = ch.name;
       document.getElementById('currCategory').innerHTML = ch.category;
@@ -808,10 +814,10 @@
       }
       try {
         player.pause();
-        player.removeAttribute('src');
       } catch (e) {}
 
       // Important for older iOS Safari: unlock media element during direct user tap gesture
+      // (Avoid removeAttribute('src') before load() — iOS 5 Safari fires MEDIA_ERR_SRC_NOT_SUPPORTED on empty load!)
       if (fromUserGesture && isLegacyIOS) {
         try { player.load(); } catch (e) {}
       }
@@ -850,6 +856,7 @@
     }
 
     function loadStreamUrl(streamUrl, reqId) {
+      isSwitching = false;
       if (canPlayNativeHls()) {
         player.src = streamUrl;
         try {
