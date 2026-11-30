@@ -1,5 +1,7 @@
 FROM python:3.12-alpine
 
+RUN apk add --no-cache ffmpeg libva-intel-driver
+
 WORKDIR /app
 
 COPY server.py .

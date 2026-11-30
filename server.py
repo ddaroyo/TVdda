@@ -3,15 +3,22 @@ import base64
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-PORT = 8080
+PORT = int(os.environ.get("PORT", "8080"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PUBLIC_DIR = os.path.join(BASE_DIR, "public")
+TRANSCODE_ROOT = os.path.join(tempfile.gettempdir(), "tvwa_hls")
+VAAPI_DEVICE = os.environ.get("VAAPI_DEVICE", "/dev/dri/renderD128")
 
 DEFAULT_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
@@ -28,6 +35,37 @@ ALLOWED_HOST_SUFFIXES = (
     ".imbc.com",
     ".ebs.co.kr",
 )
+
+# Transcoding presets tailored for legacy iPad 1 (A4, 256MB RAM, H.264 Baseline L3.0) & low-bandwidth devices
+TRANSCODE_PROFILES = {
+    "270p": {
+        "width": 480,
+        "height": 270,
+        "fps": 24,
+        "gop": 48,
+        "vb": "320k",
+        "maxrate": "380k",
+        "bufsize": "640k",
+        "ab": "48k",
+        "level": "3.0",
+        "label": "초경량 270p",
+    },
+    "360p": {
+        "width": 640,
+        "height": 360,
+        "fps": 24,
+        "gop": 48,
+        "vb": "520k",
+        "maxrate": "620k",
+        "bufsize": "1000k",
+        "ab": "64k",
+        "level": "3.0",
+        "label": "경량 360p",
+    },
+}
+
+MAX_TRANSCODE_SESSIONS = int(os.environ.get("MAX_TRANSCODE_SESSIONS", "2"))
+SESSION_IDLE_TIMEOUT = int(os.environ.get("SESSION_IDLE_TIMEOUT", "25"))
 
 CHANNELS = [
     # 지상파
@@ -86,7 +124,6 @@ class StreamUnavailableError(Exception):
 def get_ios_major_version(user_agent):
     if not user_agent:
         return None
-    # Match iOS version on iPad/iPhone/iPod (e.g., "CPU OS 5_1_1 like Mac OS X", "CPU OS 9_3_5 like Mac OS X")
     m = re.search(r"(?:CPU(?: iPhone)? OS|iPhone OS)\s+(\d+)_", user_agent)
     if m:
         try:
@@ -102,10 +139,20 @@ def is_legacy_ios(user_agent):
 
 
 def is_low_codec_device(user_agent):
-    # iPad 1st Gen / iPhone 4 / iPod touch 4th Gen (A4 chip, max iOS 5.1.1~6)
-    # Only supports up to H.264 Level 3.1 smoothly; iPad mini 1 / iPad 2+ (A5+, iOS 8~9) supports High Profile HD!
     major = get_ios_major_version(user_agent)
     return major is not None and major <= 5
+
+
+def is_radio_channel(ch):
+    return bool(ch and ch.get("category") == "라디오")
+
+
+def has_ffmpeg():
+    return shutil.which("ffmpeg") is not None
+
+
+def has_vaapi():
+    return os.path.exists(VAAPI_DEVICE) and has_ffmpeg()
 
 
 def is_allowed_proxy_url(url):
@@ -182,15 +229,24 @@ def get_kbs_stream(code, legacy=False):
         data = json.loads(res.read().decode("utf-8"))
         items = data.get("channel_item") or []
         chosen_url = None
-        for item in items:
-            if item.get("media_type") in ("tv", "radio") and item.get("service_url"):
-                chosen_url = item["service_url"]
-                break
+
+        # If legacy fallback without transcoding, prefer preview (256Kbps Baseline) if available
+        if legacy:
+            for item in items:
+                if item.get("media_type") == "preview" and item.get("service_url"):
+                    chosen_url = item["service_url"]
+                    break
+
+        if not chosen_url:
+            for item in items:
+                if item.get("media_type") in ("tv", "radio") and item.get("service_url"):
+                    chosen_url = item["service_url"]
+                    break
+
         if not chosen_url and items and items[0].get("service_url"):
             chosen_url = items[0]["service_url"]
 
         if chosen_url:
-            # Verify KBS N cable channels where AES-128 key server returns 403 during copyright blackout
             if str(code).startswith("N"):
                 try:
                     m_req = urllib.request.Request(chosen_url, headers=upstream_headers_for(chosen_url))
@@ -210,6 +266,15 @@ def get_kbs_stream(code, legacy=False):
     raise StreamUnavailableError("KBS 온에어 스트림 주소를 찾을 수 없습니다.")
 
 
+def _url_is_reachable(url):
+    try:
+        req = urllib.request.Request(url, headers=upstream_headers_for(url))
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
 def get_sbs_stream(code, legacy=False):
     api_url = (
         f"http://apis.sbs.co.kr/play-api/1.0/onair/channel/{code}"
@@ -222,11 +287,9 @@ def get_sbs_stream(code, legacy=False):
         info = onair.get("info") or {}
         source = onair.get("source") or {}
 
-        # On legacy iPad 1 (A4 chip, max H.264 Level 3.1), prefer captionurl if available
-        # because SBS main 720p stream uses High Profile Level 4.0 (avc1.100.40), whereas
-        # captionurl uses Main Profile Level 3.1 (avc1.77.31, ~850Kbps) which decodes smoothly!
         if legacy and source.get("captionurl"):
-            return source["captionurl"]
+            if _url_is_reachable(source["captionurl"]):
+                return source["captionurl"]
 
         url = (source.get("mediasource") or {}).get("mediaurl")
         if url:
@@ -298,6 +361,225 @@ def resolve_stream(channel_id, legacy=False):
     return None
 
 
+class TranscodeSession:
+    def __init__(self, key, channel_id, quality, work_dir):
+        self.key = key
+        self.channel_id = channel_id
+        self.quality = quality
+        self.work_dir = work_dir
+        self.playlist_path = os.path.join(work_dir, "index.m3u8")
+        self.proc = None
+        self.last_access = time.time()
+        self.started_at = time.time()
+        self.use_vaapi = has_vaapi()
+        self.lock = threading.Lock()
+        self.stopped = False
+
+    def touch(self):
+        self.last_access = time.time()
+
+    def is_running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def build_ffmpeg_cmd(self, input_url):
+        prof = TRANSCODE_PROFILES[self.quality]
+        hdrs = upstream_headers_for(input_url)
+        hdr_str = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+        if self.use_vaapi:
+            cmd += [
+                "-hwaccel", "vaapi",
+                "-hwaccel_device", VAAPI_DEVICE,
+                "-hwaccel_output_format", "vaapi",
+            ]
+
+        cmd += [
+            "-rw_timeout", "10000000",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "3",
+            "-headers", hdr_str,
+            "-i", input_url,
+        ]
+
+        if self.use_vaapi:
+            cmd += [
+                "-vf", f"scale_vaapi=w={prof['width']}:h={prof['height']}:format=nv12",
+                "-r", str(prof["fps"]),
+                "-g", str(prof["gop"]),
+                "-c:v", "h264_vaapi",
+                "-profile:v", "constrained_baseline",
+                "-level", prof["level"],
+                "-b:v", prof["vb"],
+                "-maxrate", prof["maxrate"],
+                "-bufsize", prof["bufsize"],
+            ]
+        else:
+            cmd += [
+                "-vf", f"scale={prof['width']}:{prof['height']},format=yuv420p",
+                "-r", str(prof["fps"]),
+                "-g", str(prof["gop"]),
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-tune", "zerolatency",
+                "-profile:v", "baseline",
+                "-level", prof["level"],
+                "-b:v", prof["vb"],
+                "-maxrate", prof["maxrate"],
+                "-bufsize", prof["bufsize"],
+            ]
+
+        seg_pattern = os.path.join(self.work_dir, "seg_%05d.ts")
+        cmd += [
+            "-c:a", "aac",
+            "-b:a", prof["ab"],
+            "-ac", "2",
+            "-ar", "44100",
+            "-f", "hls",
+            "-hls_time", "2",
+            "-hls_list_size", "6",
+            "-hls_delete_threshold", "2",
+            "-hls_flags", "delete_segments+independent_segments+temp_file",
+            "-hls_segment_filename", seg_pattern,
+            self.playlist_path,
+        ]
+        return cmd
+
+    def start(self, input_url):
+        with self.lock:
+            if self.stopped:
+                return False
+            self._cleanup_files()
+            os.makedirs(self.work_dir, exist_ok=True)
+            cmd = self.build_ffmpeg_cmd(input_url)
+            self.proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            self.started_at = time.time()
+            self.touch()
+
+        # Wait up to 8.5s for first HLS segment & playlist to be ready
+        deadline = time.time() + 8.5
+        while time.time() < deadline:
+            if os.path.exists(self.playlist_path) and os.path.getsize(self.playlist_path) > 40:
+                return True
+            if self.proc.poll() is not None:
+                # If VAAPI failed on a particular stream format, fall back to CPU libx264 once
+                if self.use_vaapi and not self.stopped:
+                    self.use_vaapi = False
+                    return self.start(input_url)
+                return False
+            time.sleep(0.15)
+        return os.path.exists(self.playlist_path)
+
+    def _cleanup_files(self):
+        if os.path.exists(self.work_dir):
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            proc = self.proc
+            self.proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self._cleanup_files()
+
+
+class TranscodeManager:
+    def __init__(self):
+        self.sessions = {}
+        self.lock = threading.Lock()
+        os.makedirs(TRANSCODE_ROOT, exist_ok=True)
+        self._reaper_thread = threading.Thread(target=self._reap_loop, daemon=True)
+        self._reaper_thread.start()
+
+    def get_or_start(self, channel_id, quality, client_ip=""):
+        if quality not in TRANSCODE_PROFILES:
+            quality = "270p"
+        key = f"{channel_id}_{quality}"
+
+        with self.lock:
+            existing = self.sessions.get(key)
+            if existing and existing.is_running() and os.path.exists(existing.playlist_path):
+                existing.touch()
+                return existing
+
+            # Stop dead session for same key if any
+            if existing:
+                self.sessions.pop(key, None)
+                threading.Thread(target=existing.stop, daemon=True).start()
+
+            # Evict oldest session(s) if we are at capacity so instant channel switching stays light on NAS
+            while len(self.sessions) >= MAX_TRANSCODE_SESSIONS:
+                oldest_key = min(self.sessions.keys(), key=lambda k: self.sessions[k].last_access)
+                old_sess = self.sessions.pop(oldest_key, None)
+                if old_sess:
+                    threading.Thread(target=old_sess.stop, daemon=True).start()
+
+            work_dir = os.path.join(TRANSCODE_ROOT, key)
+            sess = TranscodeSession(key, channel_id, quality, work_dir)
+            self.sessions[key] = sess
+
+        try:
+            # Always fetch high-compatibility upstream stream (non-legacy) so SBS 720p etc. work cleanly
+            upstream_url = resolve_stream(channel_id, legacy=False)
+            if not upstream_url:
+                raise StreamUnavailableError("스트림 주소를 찾을 수 없습니다.")
+            ok = sess.start(upstream_url)
+            if not ok:
+                with self.lock:
+                    if self.sessions.get(key) is sess:
+                        self.sessions.pop(key, None)
+                sess.stop()
+                raise RuntimeError("실시간 경량 변환기 초기화에 실패했습니다.")
+            return sess
+        except Exception:
+            with self.lock:
+                if self.sessions.get(key) is sess:
+                    self.sessions.pop(key, None)
+            sess.stop()
+            raise
+
+    def get_session(self, key):
+        with self.lock:
+            sess = self.sessions.get(key)
+            if sess:
+                sess.touch()
+            return sess
+
+    def _reap_loop(self):
+        while True:
+            time.sleep(5)
+            now = time.time()
+            to_stop = []
+            with self.lock:
+                for key, sess in list(self.sessions.items()):
+                    idle = now - sess.last_access
+                    dead = not sess.is_running() and (now - sess.started_at > 10)
+                    if idle > SESSION_IDLE_TIMEOUT or dead:
+                        self.sessions.pop(key, None)
+                        to_stop.append(sess)
+            for sess in to_stop:
+                try:
+                    sess.stop()
+                except Exception:
+                    pass
+
+
+TRANSCODER = TranscodeManager()
+
+
 class ReliableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -308,9 +590,10 @@ class TVwaHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
 
     def log_message(self, fmt, *args):
-        # Suppress noisy per-segment .ts logs while keeping API/page errors visible
-        if args and isinstance(args[0], str) and "/api/hls/seg.ts" in args[0]:
-            return
+        if args and isinstance(args[0], str):
+            req_line = args[0]
+            if "/api/hls/seg.ts" in req_line or "/api/tc/" in req_line:
+                return
         super().log_message(fmt, *args)
 
     def send_json(self, status_code, payload):
@@ -327,6 +610,18 @@ class TVwaHandler(SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
+        if path == "/api/health":
+            self.send_json(
+                200,
+                {
+                    "status": "ok",
+                    "ffmpeg": has_ffmpeg(),
+                    "vaapi": has_vaapi(),
+                    "activeTranscodes": len(TRANSCODER.sessions),
+                },
+            )
+            return
+
         if path == "/api/channels":
             self.send_json(200, CHANNELS)
             return
@@ -335,11 +630,47 @@ class TVwaHandler(SimpleHTTPRequestHandler):
             query = urllib.parse.parse_qs(parsed.query)
             ch_id = query.get("id", [""])[0]
             mode = query.get("mode", ["proxy"])[0]
+            quality = query.get("quality", ["auto"])[0]
             ua = self.headers.get("User-Agent", "")
             legacy_ios = is_legacy_ios(ua)
             low_codec = (query.get("lowcodec", [""])[0] == "1") or is_low_codec_device(ua)
 
+            ch = CHANNEL_MAP.get(ch_id)
+            if not ch:
+                self.send_json(404, {"status": "error", "message": "존재하지 않는 채널입니다."})
+                return
+
+            # Determine effective quality:
+            # - "270p" or "360p": real-time VAAPI/FFmpeg lightweight transcode (for TV channels)
+            # - "source": original broadcaster HLS via proxy/direct
+            # - "auto": "270p" on iPad 1 / iOS <= 5, "source" on newer devices
+            if quality == "auto":
+                eff_quality = "270p" if low_codec else "source"
+            elif quality in ("270p", "360p", "source"):
+                eff_quality = quality
+            else:
+                eff_quality = "270p" if low_codec else "source"
+
             try:
+                # Radio channels are already lightweight AAC (~64-128kbps), no video transcode needed
+                if eff_quality in TRANSCODE_PROFILES and not is_radio_channel(ch) and has_ffmpeg():
+                    sess = TRANSCODER.get_or_start(ch_id, eff_quality, self.client_address[0])
+                    tc_url = f"/api/tc/{sess.key}/index.m3u8"
+                    self.send_json(
+                        200,
+                        {
+                            "status": "success",
+                            "channelId": ch_id,
+                            "url": tc_url,
+                            "transcoded": True,
+                            "quality": eff_quality,
+                            "hwaccel": sess.use_vaapi,
+                            "legacy": legacy_ios,
+                            "lowCodec": low_codec,
+                        },
+                    )
+                    return
+
                 raw_url = resolve_stream(ch_id, legacy=low_codec)
                 if not raw_url:
                     self.send_json(404, {"status": "error", "message": "존재하지 않는 채널입니다."})
@@ -353,6 +684,8 @@ class TVwaHandler(SimpleHTTPRequestHandler):
                         "channelId": ch_id,
                         "url": final_url,
                         "rawUrl": raw_url,
+                        "transcoded": False,
+                        "quality": "source",
                         "legacy": legacy_ios,
                         "lowCodec": low_codec,
                     },
@@ -363,11 +696,70 @@ class TVwaHandler(SimpleHTTPRequestHandler):
                 self.send_json(500, {"status": "error", "message": f"스트림 연결 실패: {e}"})
             return
 
+        if path.startswith("/api/tc/"):
+            self.handle_transcode_file(path)
+            return
+
         if path == "/api/hls" or path.startswith("/api/hls/"):
             self.handle_hls_proxy(parsed)
             return
 
         super().do_GET()
+
+    def handle_transcode_file(self, path):
+        # Format: /api/tc/<session_key>/<filename>
+        parts = path.strip("/").split("/")
+        if len(parts) != 4:
+            self.send_error(404, "Invalid transcode path")
+            return
+        _, _, key, filename = parts
+        if not re.match(r"^[a-zA-Z0-9_.-]+$", key) or not re.match(r"^[a-zA-Z0-9_.-]+$", filename):
+            self.send_error(400, "Invalid path characters")
+            return
+
+        sess = TRANSCODER.get_session(key)
+        if not sess:
+            # Auto-recover if playlist requested right after idle timeout
+            if filename == "index.m3u8" and "_" in key:
+                ch_id, qual = key.rsplit("_", 1)
+                if ch_id in CHANNEL_MAP and qual in TRANSCODE_PROFILES:
+                    try:
+                        sess = TRANSCODER.get_or_start(ch_id, qual, self.client_address[0])
+                    except Exception:
+                        sess = None
+            if not sess:
+                self.send_error(404, "Transcode session expired")
+                return
+
+        file_path = os.path.join(sess.work_dir, filename)
+        if not os.path.isfile(file_path):
+            self.send_error(404, "Segment not found")
+            return
+
+        try:
+            with open(file_path, "rb") as f:
+                data = f.read()
+            if filename.endswith(".m3u8"):
+                ctype = "application/vnd.apple.mpegurl"
+                cache = "no-store, no-cache, must-revalidate"
+            else:
+                ctype = "video/MP2T"
+                cache = "public, max-age=20"
+
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", cache)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            pass
+        except Exception as e:
+            try:
+                self.send_error(500, f"Read error: {e}")
+            except Exception:
+                pass
 
     def handle_hls_proxy(self, parsed):
         query = urllib.parse.parse_qs(parsed.query)
@@ -423,7 +815,6 @@ class TVwaHandler(SimpleHTTPRequestHandler):
                         self.wfile.write(raw_bytes)
                         return
 
-                # Binary segment (.ts, .aac) or AES-128 key
                 if parsed.path.endswith("key.bin"):
                     out_ctype = "application/octet-stream"
                 elif url_path.endswith(".ts") or parsed.path.endswith(".ts"):
@@ -449,7 +840,6 @@ class TVwaHandler(SimpleHTTPRequestHandler):
                     self.wfile.write(chunk)
 
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
-            # Client switched channel or closed connection mid-segment
             pass
         except urllib.error.HTTPError as e:
             try:
@@ -468,8 +858,9 @@ if __name__ == "__main__":
     server_address = ("0.0.0.0", PORT)
     httpd = ReliableThreadingHTTPServer(server_address, TVwaHandler)
     print("=====================================================")
-    print("  TVdda Web App Server (with Legacy iOS HLS Proxy)   ")
+    print("  TVdda Web App Server (Legacy iOS + VAAPI Transcoder)")
     print(f"  Listening on http://0.0.0.0:{PORT}")
+    print(f"  FFmpeg: {has_ffmpeg()} | VAAPI ({VAAPI_DEVICE}): {has_vaapi()}")
     print("=====================================================")
     try:
         httpd.serve_forever()

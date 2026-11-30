@@ -267,7 +267,7 @@
       }
     }
     .channel-info-text {
-      padding-right: 92px;
+      padding-right: 175px;
     }
     .channel-meta-cat {
       font-size: 11px;
@@ -292,7 +292,7 @@
     .action-btn {
       display: inline-block;
       vertical-align: middle;
-      padding: 7px 11px;
+      padding: 7px 10px;
       border-radius: 8px;
       background-color: #1e293b;
       border: 1px solid #334155;
@@ -304,6 +304,24 @@
     }
     .action-btn:active {
       background-color: #334155;
+    }
+    .action-btn-quality {
+      background-color: #172554;
+      border-color: #2563eb;
+      color: #93c5fd;
+    }
+
+    /* Ultra-light UI rules on iPad 1 (iOS 5 / SGX535 GPU) to keep video decoding silky smooth */
+    body.low-power-ui .overlay-panel {
+      background-color: #0b0f19;
+    }
+    body.low-power-ui .unmute-banner {
+      background-color: #0f172a;
+    }
+    body.low-power-ui .spinner {
+      -webkit-animation: none;
+      animation: none;
+      border-color: #3b82f6;
     }
 
     /* Notice Tip for Legacy iPad */
@@ -505,12 +523,13 @@
           <h2 id="currChannelName" class="channel-meta-title">채널을 선택해 시청을 시작하세요</h2>
         </div>
         <div class="player-actions">
+          <button type="button" id="qualityBtn" onclick="cycleQuality()" class="action-btn action-btn-quality">화질: 자동</button>
           <button type="button" onclick="reloadCurrentChannel()" class="action-btn">새로고침</button>
         </div>
       </div>
 
       <div id="legacyNotice" class="legacy-tip hidden">
-        iPad 구형 Safari 호환 모드가 활성화되었습니다. 모든 방송 스트림(KBS·MBC·SBS·EBS)을 서버가 중계하여 재생합니다. 일부 케이블 스포츠/예능 채널은 방송사 저작권 제한이나 HD 코덱 한계로 재생되지 않을 수 있습니다.
+        iPad 1 초경량 모드가 활성화되었습니다. QNAP 서버가 모든 방송을 실시간 초경량 스트림(270p · Baseline L3.0 · 비암호화)으로 변환해 버퍼링 없이 가볍게 재생합니다. 우측 상단 화질 버튼으로 360p/원본 전환도 가능합니다.
       </div>
     </section>
 
@@ -552,10 +571,11 @@
     var overlaySubMsg = document.getElementById('overlaySubMsg');
     var overlayPlayBtn = document.getElementById('overlayPlayBtn');
     var unmuteBanner = document.getElementById('unmuteBanner');
+    var qualityBtn = document.getElementById('qualityBtn');
 
     // Detect legacy iOS tiers:
-    // - iOS <= 5 (iPad 1st Gen, A4 chip): Needs Level 3.1 low-codec stream + legacy Safari UI/gesture handling
-    // - iOS 6 ~ 10 (iPad mini 1st Gen / iPad 2~4, A5+ chip): Supports 720p HD High Profile + legacy Safari UI/gesture handling
+    // - iOS <= 5 (iPad 1st Gen, A4 chip): Defaults to 270p ultra-light VAAPI transcode + low-power UI
+    // - iOS 6 ~ 10 (iPad mini 1st Gen / iPad 2~4, A5+ chip): Supports 720p HD or optional 360p/270p
     var ua = navigator.userAgent || '';
     var iosMajor = 0;
     var isLegacyIOS = false;
@@ -571,13 +591,55 @@
       }
     }
 
+    // Quality mode: '270p' (ultra-light), '360p' (light), 'source' (original HD)
+    var currentQuality = isLowCodecDevice ? '270p' : 'source';
+    try {
+      var savedQ = window.localStorage ? window.localStorage.getItem('tvwa_quality') : null;
+      if (savedQ === '270p' || savedQ === '360p' || savedQ === 'source') {
+        currentQuality = savedQ;
+      }
+    } catch (e) {}
+
+    function updateQualityButton() {
+      if (!qualityBtn) return;
+      if (currentQuality === '270p') {
+        qualityBtn.innerHTML = '화질: 270p 초경량';
+      } else if (currentQuality === '360p') {
+        qualityBtn.innerHTML = '화질: 360p 경량';
+      } else {
+        qualityBtn.innerHTML = '화질: 원본 HD';
+      }
+    }
+
+    function cycleQuality() {
+      if (currentQuality === '270p') {
+        currentQuality = '360p';
+      } else if (currentQuality === '360p') {
+        currentQuality = 'source';
+      } else {
+        currentQuality = '270p';
+      }
+      try {
+        if (window.localStorage) {
+          window.localStorage.setItem('tvwa_quality', currentQuality);
+        }
+      } catch (e) {}
+      updateQualityButton();
+      if (currentChannel) {
+        playChannel(currentChannel, true);
+      }
+    }
+
+    updateQualityButton();
+
     if (isLowCodecDevice) {
-      document.getElementById('modeBadge').innerHTML = 'iPad 1 호환';
+      document.body.className = 'low-power-ui';
+      document.getElementById('modeBadge').innerHTML = 'iPad 1 초경량';
       document.getElementById('legacyNotice').className = 'legacy-tip';
     } else if (isLegacyIOS) {
-      document.getElementById('modeBadge').innerHTML = 'iPad HD 호환';
+      document.getElementById('modeBadge').innerHTML = 'iPad 호환';
       var noticeEl = document.getElementById('legacyNotice');
-      noticeEl.innerHTML = '구형 iPad HD 호환 모드가 활성화되었습니다. 모든 방송 스트림을 서버가 안전하게 중계하여 720p 고화질로 재생합니다.';
+      noticeEl.innerHTML = '구형 iPad 호환 모드가 활성화되었습니다. 재생이 무거우면 우측의 [화질] 버튼을 눌러 270p/360p 경량 모드로 전환하세요.';
       noticeEl.className = 'legacy-tip';
     }
 
@@ -746,6 +808,7 @@
       }
       try {
         player.pause();
+        player.removeAttribute('src');
       } catch (e) {}
 
       // Important for older iOS Safari: unlock media element during direct user tap gesture
@@ -753,9 +816,14 @@
         try { player.load(); } catch (e) {}
       }
 
-      setOverlay(true, true, ch.name + ' 연결 중...', '스트림 주소를 준비하고 있습니다.', false);
+      var subStatus = (currentQuality === 'source' || ch.category === '라디오')
+        ? '스트림 주소를 준비하고 있습니다.'
+        : '서버에서 ' + currentQuality + ' 경량 스트림으로 실시간 변환 중... (약 2초)';
+      setOverlay(true, true, ch.name + ' 연결 중...', subStatus, false);
 
-      var apiUrl = '/api/stream?id=' + encodeURIComponent(ch.id) + (isLowCodecDevice ? '&lowcodec=1' : '');
+      var apiUrl = '/api/stream?id=' + encodeURIComponent(ch.id)
+        + '&quality=' + encodeURIComponent(currentQuality)
+        + (isLowCodecDevice ? '&lowcodec=1' : '');
       ajaxGet(apiUrl, function(data) {
         if (reqId !== activeReqId) return;
 
