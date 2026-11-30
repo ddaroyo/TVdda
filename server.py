@@ -376,6 +376,8 @@ class TranscodeSession:
         self.started_at = time.time()
         self.use_vaapi = has_vaapi()
         self.lock = threading.Lock()
+        self.ready_event = threading.Event()
+        self.start_ok = False
         self.stopped = False
 
     def touch(self):
@@ -407,37 +409,38 @@ class TranscodeSession:
         ]
 
         if self.use_vaapi:
+            # Hybrid pipeline: Intel GPU (VAAPI) decodes HD & scales in hardware,
+            # while libx264 (ultrafast) writes a 100% textbook H.264 Baseline Level 3.0
+            # bitstream (avc1.42e01e, zero B-frames, strict SPS/VUI) so iPad 1 (iOS 5.1.1)
+            # and all Safari/QuickTime/hls.js players decode without any hardware quirk!
             cmd += [
-                "-vf", f"scale_vaapi=w={prof['width']}:h={prof['height']}:format=nv12",
-                "-r", str(prof["fps"]),
-                "-g", str(prof["gop"]),
-                "-c:v", "h264_vaapi",
-                "-aud", "1",
-                "-profile:v", "constrained_baseline",
-                "-level", prof["vaapi_level"],
-                "-b:v", prof["vb"],
-                "-maxrate", prof["maxrate"],
-                "-bufsize", prof["bufsize"],
+                "-vf", f"scale_vaapi=w={prof['width']}:h={prof['height']}:format=nv12,hwdownload,format=nv12",
             ]
         else:
             cmd += [
                 "-vf", f"scale={prof['width']}:{prof['height']},format=yuv420p",
-                "-r", str(prof["fps"]),
-                "-g", str(prof["gop"]),
-                "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-tune", "zerolatency",
-                "-profile:v", "baseline",
-                "-level", prof["x264_level"],
-                "-x264-params", "aud=1",
-                "-b:v", prof["vb"],
-                "-maxrate", prof["maxrate"],
-                "-bufsize", prof["bufsize"],
             ]
 
+        cmd += [
+            "-r", str(prof["fps"]),
+            "-g", str(prof["gop"]),
+            "-keyint_min", str(prof["gop"]),
+            "-sc_threshold", "0",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-profile:v", "baseline",
+            "-level", prof["x264_level"],
+            "-x264-params", "aud=1:bframes=0:ref=1:cabac=0",
+            "-b:v", prof["vb"],
+            "-maxrate", prof["maxrate"],
+            "-bufsize", prof["bufsize"],
+        ]
+
         seg_pattern = os.path.join(self.work_dir, "seg_%05d.ts")
-        # IMPORTANT: Do NOT pass independent_segments here — that forces #EXT-X-VERSION:6,
-        # which iOS 5~9 Safari / legacy QuickTime HLS parsers reject (must be #EXT-X-VERSION:3)!
+        # IMPORTANT:
+        # - Do NOT pass independent_segments (forces #EXT-X-VERSION:6, rejected by iOS 5 Safari)
+        # - Wait for >= 3 segments in _playlist_ready() so Apple native HLS live buffer starts immediately
         cmd += [
             "-c:a", "aac",
             "-b:a", prof["ab"],
@@ -459,9 +462,9 @@ class TranscodeSession:
         try:
             with open(self.playlist_path, "r", encoding="utf-8", errors="ignore") as f:
                 txt = f.read()
-            # Wait for at least 2 segments in live m3u8 so Apple native HLS starts playing immediately without stalling
+            # Apple HLS spec requires at least 3 segments in a live sliding-window m3u8 before playback begins!
             segs = [ln for ln in txt.splitlines() if ln.strip() and not ln.startswith("#")]
-            return len(segs) >= 2
+            return len(segs) >= 3
         except Exception:
             return False
 
@@ -480,19 +483,25 @@ class TranscodeSession:
             self.started_at = time.time()
             self.touch()
 
-        # Wait up to 9.5s for initial 2 HLS segments to be ready
-        deadline = time.time() + 9.5
+        # Wait up to 11s for initial 3 HLS segments (~1.8s with 4.5x VAAPI decode) to be ready
+        deadline = time.time() + 11.0
         while time.time() < deadline:
             if self._playlist_ready():
+                self.start_ok = True
+                self.ready_event.set()
                 return True
             if self.proc.poll() is not None:
-                # If VAAPI failed on a particular stream format, fall back to CPU libx264 once
+                # If VAAPI hwdecode failed on a particular stream format, fall back to pure CPU once
                 if self.use_vaapi and not self.stopped:
                     self.use_vaapi = False
                     return self.start(input_url)
+                self.start_ok = False
+                self.ready_event.set()
                 return False
             time.sleep(0.15)
-        return os.path.exists(self.playlist_path) and os.path.getsize(self.playlist_path) > 40
+        self.start_ok = os.path.exists(self.playlist_path) and os.path.getsize(self.playlist_path) > 40
+        self.ready_event.set()
+        return self.start_ok
 
     def _cleanup_files(self):
         if os.path.exists(self.work_dir):
@@ -530,25 +539,39 @@ class TranscodeManager:
 
         with self.lock:
             existing = self.sessions.get(key)
-            if existing and existing.is_running() and os.path.exists(existing.playlist_path):
-                existing.touch()
-                return existing
+            if existing and not existing.stopped:
+                if existing.is_running() and existing.ready_event.is_set() and existing.start_ok:
+                    existing.touch()
+                    return existing
+                if not existing.ready_event.is_set():
+                    wait_sess = existing
+                else:
+                    wait_sess = None
+            else:
+                wait_sess = None
 
-            # Stop dead session for same key if any
-            if existing:
-                self.sessions.pop(key, None)
-                threading.Thread(target=existing.stop, daemon=True).start()
+            if wait_sess is None:
+                if existing:
+                    self.sessions.pop(key, None)
+                    threading.Thread(target=existing.stop, daemon=True).start()
 
-            # Evict oldest session(s) if we are at capacity so instant channel switching stays light on NAS
-            while len(self.sessions) >= MAX_TRANSCODE_SESSIONS:
-                oldest_key = min(self.sessions.keys(), key=lambda k: self.sessions[k].last_access)
-                old_sess = self.sessions.pop(oldest_key, None)
-                if old_sess:
-                    threading.Thread(target=old_sess.stop, daemon=True).start()
+                # Evict oldest session(s) if we are at capacity so instant channel switching stays light on NAS
+                while len(self.sessions) >= MAX_TRANSCODE_SESSIONS:
+                    oldest_key = min(self.sessions.keys(), key=lambda k: self.sessions[k].last_access)
+                    old_sess = self.sessions.pop(oldest_key, None)
+                    if old_sess:
+                        threading.Thread(target=old_sess.stop, daemon=True).start()
 
-            work_dir = os.path.join(TRANSCODE_ROOT, key)
-            sess = TranscodeSession(key, channel_id, quality, work_dir)
-            self.sessions[key] = sess
+                work_dir = os.path.join(TRANSCODE_ROOT, key)
+                sess = TranscodeSession(key, channel_id, quality, work_dir)
+                self.sessions[key] = sess
+
+        if wait_sess is not None:
+            wait_sess.ready_event.wait(timeout=12.0)
+            if wait_sess.start_ok and wait_sess.is_running():
+                wait_sess.touch()
+                return wait_sess
+            raise RuntimeError("실시간 경량 변환기 준비 대기 중 실패했습니다.")
 
         try:
             # Always fetch high-compatibility upstream stream (non-legacy) so SBS 720p etc. work cleanly
@@ -617,13 +640,16 @@ class TVwaHandler(SimpleHTTPRequestHandler):
 
     def send_json(self, status_code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status_code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            pass
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
