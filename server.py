@@ -67,7 +67,7 @@ TRANSCODE_PROFILES = {
     },
 }
 
-MAX_TRANSCODE_SESSIONS = int(os.environ.get("MAX_TRANSCODE_SESSIONS", "2"))
+MAX_TRANSCODE_SESSIONS = int(os.environ.get("MAX_TRANSCODE_SESSIONS", "3"))
 SESSION_IDLE_TIMEOUT = int(os.environ.get("SESSION_IDLE_TIMEOUT", "35"))
 
 CHANNELS = [
@@ -144,6 +144,17 @@ def is_legacy_ios(user_agent):
 def is_low_codec_device(user_agent):
     major = get_ios_major_version(user_agent)
     return major is not None and major <= 5
+
+
+def default_quality_for_ua(user_agent, low_codec=False):
+    if low_codec or is_low_codec_device(user_agent):
+        return "270p"
+    major = get_ios_major_version(user_agent)
+    # iPad mini 1 / iPad 2~4 (iOS 6~9, 512MB~1GB RAM) run smoothly and universally on 360p transcode
+    # without hitting High Profile Level 4.0 / memory pressure on heavy HD channels
+    if major is not None and major <= 9:
+        return "360p"
+    return "source"
 
 
 def is_radio_channel(ch):
@@ -657,7 +668,7 @@ class TVwaHandler(SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/tvdda", "/tvdda/", "/TVdda", "/TVdda/"):
             idx_path = os.path.join(PUBLIC_DIR, "index.html")
             body_len = os.path.getsize(idx_path)
             self.send_response(200)
@@ -682,7 +693,7 @@ class TVwaHandler(SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/tvdda", "/tvdda/", "/TVdda", "/TVdda/"):
             idx_path = os.path.join(PUBLIC_DIR, "index.html")
             with open(idx_path, "rb") as f:
                 body = f.read()
@@ -730,13 +741,11 @@ class TVwaHandler(SimpleHTTPRequestHandler):
             # Determine effective quality:
             # - "270p" or "360p": real-time VAAPI/FFmpeg lightweight transcode (for TV channels)
             # - "source": original broadcaster HLS via proxy/direct
-            # - "auto": "270p" on iPad 1 / iOS <= 5, "source" on newer devices
-            if quality == "auto":
-                eff_quality = "270p" if low_codec else "source"
-            elif quality in ("270p", "360p", "source"):
+            # - "auto": "270p" on iOS <= 5, "360p" on iOS 6~9 (iPad mini 1 / iPad 2~4), "source" on newer devices
+            if quality in ("270p", "360p", "source"):
                 eff_quality = quality
             else:
-                eff_quality = "270p" if low_codec else "source"
+                eff_quality = default_quality_for_ua(ua, low_codec=low_codec)
 
             try:
                 # Radio channels are already lightweight AAC (~64-128kbps), no video transcode needed
@@ -794,8 +803,9 @@ class TVwaHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def handle_live_entry(self, parsed, head_only=False):
-        """Direct synchronous M3U8 endpoint (/api/live/<channel_id>.m3u8?quality=270p)
-        so iPad 1 (iOS 5.1.1 Safari) can set video.src + video.play() directly inside onclick without XHR!"""
+        """Direct synchronous M3U8 endpoint (/api/live/<channel_id>.m3u8?quality=...)
+        Serves a clean #EXTM3U playlist directly (HTTP 200, no 302 redirect) so iOS 5~10 Safari / QuickTime
+        never trips on redirect caching or Range: bytes=0-1 probe truncation."""
         m = re.match(r"^/api/live/([a-zA-Z0-9_-]+)\.m3u8$", parsed.path)
         if not m:
             self.send_error(404, "Invalid live channel path")
@@ -811,45 +821,59 @@ class TVwaHandler(SimpleHTTPRequestHandler):
         ua = self.headers.get("User-Agent", "")
         low_codec = (query.get("lowcodec", [""])[0] == "1") or is_low_codec_device(ua)
 
-        if quality == "auto":
-            eff_quality = "270p" if low_codec else "source"
-        elif quality in ("270p", "360p", "source"):
+        if quality in ("270p", "360p", "source"):
             eff_quality = quality
         else:
-            eff_quality = "270p" if low_codec else "source"
+            eff_quality = default_quality_for_ua(ua, low_codec=low_codec)
+
+        if head_only:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            return
 
         try:
             if eff_quality in TRANSCODE_PROFILES and not is_radio_channel(ch) and has_ffmpeg():
-                if head_only:
-                    # Return instant 200 OK on QuickTime HEAD probe without blocking!
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.end_headers()
-                    return
                 sess = TRANSCODER.get_or_start(ch_id, eff_quality, self.client_address[0])
-                target = f"/api/tc/{sess.key}/index.m3u8"
+                with open(sess.playlist_path, "r", encoding="utf-8", errors="replace") as f:
+                    raw_m3u8 = f.read()
+                out_lines = []
+                for raw_line in raw_m3u8.splitlines():
+                    ln = raw_line.strip()
+                    if not ln:
+                        out_lines.append("")
+                    elif ln.startswith("#"):
+                        out_lines.append(ln)
+                    else:
+                        out_lines.append(f"/api/tc/{sess.key}/{ln}")
+                body = ("\n".join(out_lines) + "\n").encode("utf-8")
             else:
-                if head_only:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
-                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.end_headers()
-                    return
                 raw_url = resolve_stream(ch_id, legacy=low_codec)
                 if not raw_url:
                     self.send_error(404, "Stream unavailable")
                     return
-                target = encode_proxy_url(raw_url, "playlist.m3u8")
+                up_req = urllib.request.Request(raw_url, headers=upstream_headers_for(raw_url))
+                with urllib.request.urlopen(up_req, timeout=8) as up:
+                    raw_bytes = up.read()
+                    final_url = up.geturl() or raw_url
+                text = raw_bytes.decode("utf-8", errors="replace")
+                if not text.lstrip().startswith("#EXTM3U"):
+                    self.send_error(502, "Invalid upstream M3U8")
+                    return
+                body = rewrite_m3u8(text, final_url).encode("utf-8")
 
-            self.send_response(302)
-            self.send_header("Location", target)
-            self.send_header("Content-Length", "0")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            pass
         except Exception as e:
             try:
                 self.send_error(502, f"Live stream error: {e}")
@@ -956,8 +980,12 @@ class TVwaHandler(SimpleHTTPRequestHandler):
             return
 
         headers = upstream_headers_for(target_url)
+        url_path = urllib.parse.urlparse(target_url).path.lower()
+        likely_m3u8 = url_path.endswith(".m3u8") or parsed.path.endswith(".m3u8")
         client_range = self.headers.get("Range")
-        if client_range and not head_only:
+        # CRITICAL: Never forward Range (e.g. QuickTime Range: bytes=0-1 probe) on .m3u8 playlists!
+        # Upstream CDNs return a 2-byte '#E' partial body, which breaks rewrite_m3u8() and causes iOS '재생 불가'.
+        if client_range and not head_only and not likely_m3u8:
             headers["Range"] = client_range
         req = urllib.request.Request(target_url, headers=headers)
 
