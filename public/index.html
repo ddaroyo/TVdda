@@ -529,7 +529,11 @@
       </div>
 
       <div id="legacyNotice" class="legacy-tip hidden">
-        iPad 1 초경량 모드가 활성화되었습니다. QNAP 서버가 모든 방송을 실시간 초경량 스트림(270p · Baseline L3.0 · 비암호화)으로 변환해 버퍼링 없이 가볍게 재생합니다. 우측 상단 화질 버튼으로 360p/원본 전환도 가능합니다.
+        iPad 1 초경량 모드가 활성화되었습니다. 내부망 전용 주소: <a href="http://192.168.0.23:18080" style="color:#60a5fa;font-weight:700;text-decoration:underline;">http://192.168.0.23:18080</a> (우측 화질 버튼으로 360p/원본 전환 가능)
+      </div>
+
+      <div id="connAddrBar" class="legacy-tip" style="margin-top:8px;">
+        <strong style="color:#cbd5e1;">접속 주소 안내</strong> · 외부(HTTPS): <a href="https://ddaroqnap.taila3e79a.ts.net/" style="color:#60a5fa;text-decoration:none;">https://ddaroqnap.taila3e79a.ts.net</a> &nbsp;|&nbsp; 내부망(동일 Wi-Fi · 구형 iPad 권장): <a href="http://192.168.0.23:18080" style="color:#34d399;font-weight:700;text-decoration:underline;">http://192.168.0.23:18080</a>
       </div>
     </section>
 
@@ -636,6 +640,11 @@
 
     updateQualityButton();
 
+    var LAN_HTTP_ORIGIN = 'http://192.168.0.23:18080';
+    var isHttpsPage = (window.location && window.location.protocol === 'https:');
+    var lanMediaTried = false;
+    var usedLanOriginOnLastTry = false;
+
     if (isLowCodecDevice) {
       document.body.className = 'low-power-ui';
       document.getElementById('modeBadge').innerHTML = 'iPad 1 초경량';
@@ -643,12 +652,12 @@
     } else if (isMidLegacyIOS) {
       document.getElementById('modeBadge').innerHTML = 'iPad mini 경량';
       var noticeEl = document.getElementById('legacyNotice');
-      noticeEl.innerHTML = 'iPad mini 1 / 구형 iPad 호환 모드(360p 실시간 경량 변환)가 활성화되었습니다. 우측 [화질] 버튼으로 270p/원본 HD 전환도 가능합니다.';
+      noticeEl.innerHTML = 'iPad mini 1 / 구형 iPad 호환 모드(360p 경량 변환) 활성화 · HTTPS 인증서로 재생이 막힐 경우 내부망 <a href="' + LAN_HTTP_ORIGIN + '" style="color:#34d399;font-weight:700;text-decoration:underline;">' + LAN_HTTP_ORIGIN + '</a> 으로 접속하세요.';
       noticeEl.className = 'legacy-tip';
     } else if (isLegacyIOS) {
       document.getElementById('modeBadge').innerHTML = 'iPad 호환';
       var noticeEl2 = document.getElementById('legacyNotice');
-      noticeEl2.innerHTML = '구형 iPad 호환 모드가 활성화되었습니다. 재생이 무거우면 우측의 [화질] 버튼을 눌러 270p/360p 경량 모드로 전환하세요.';
+      noticeEl2.innerHTML = '구형 iPad 호환 모드가 활성화되었습니다. 내부망 접속 주소: <a href="' + LAN_HTTP_ORIGIN + '" style="color:#34d399;font-weight:700;text-decoration:underline;">' + LAN_HTTP_ORIGIN + '</a>';
       noticeEl2.className = 'legacy-tip';
     }
 
@@ -700,17 +709,27 @@
       if (!currentChannel || isSwitching) return;
       if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
 
+      // If legacy iOS (e.g. iPad mini 1 on iOS 9) opened over HTTPS and AVPlayer rejected Let's Encrypt ISRG Root X1,
+      // automatically retry media URL over QNAP LAN HTTP once (if on home Wi-Fi); if outside LAN, fall back to HTTPS!
+      if (isLegacyIOS && isHttpsPage && !lanMediaTried) {
+        lanMediaTried = true;
+        playChannel(currentChannel, false, true, !usedLanOriginOnLastTry);
+        return;
+      }
+
       // Automatic codec fallback: if 'source' HD fails to decode on older iPads, switch to 360p/270p transcode once
       if (currentQuality === 'source' && currentChannel.category !== '라디오' && !autoFallbackTried) {
         autoFallbackTried = true;
         currentQuality = isLowCodecDevice ? '270p' : '360p';
         updateQualityButton();
-        playChannel(currentChannel, false, true);
+        playChannel(currentChannel, false, true, lanMediaTried);
         return;
       }
 
       var errDetail = '현재 방송 시간이 아니거나 방송사 저작권 제한 채널일 수 있습니다. 우측 [화질] 변경 또는 [새로고침]을 눌러보세요.';
-      if (player.error && player.error.code === 3) {
+      if (isLegacyIOS && isHttpsPage) {
+        errDetail = '구형 iOS HTTPS 인증서 제한일 수 있습니다. 같은 Wi-Fi라면 아래 내부망 주소(http://192.168.0.23:18080)로 접속해보세요.';
+      } else if (player.error && player.error.code === 3) {
         errDetail = '영상 디코딩 오류: 우측 [화질] 버튼을 눌러 360p/270p 경량 모드로 전환해보세요.';
       } else if (player.error && player.error.code === 4) {
         errDetail = '현재 온라인 온에어가 제한된 프로그램이거나 기기 코덱에서 지원하지 않는 스트림입니다.';
@@ -823,13 +842,14 @@
       }
     }
 
-    function playChannel(ch, fromUserGesture, keepAutoFallbackFlag) {
+    function playChannel(ch, fromUserGesture, keepAutoFallbackFlag, forceLanHttp) {
       activeReqId += 1;
       var reqId = activeReqId;
       currentChannel = ch;
       isSwitching = true;
       if (!keepAutoFallbackFlag) {
         autoFallbackTried = false;
+        lanMediaTried = false;
       }
 
       document.getElementById('currChannelName').innerHTML = ch.name;
@@ -859,7 +879,10 @@
       // player.load() with empty src poisons the element with MEDIA_ERR_SRC_NOT_SUPPORTED.
       // Instead, point player.src directly to synchronous /api/live/<id>.m3u8 and call play() right inside onclick!
       if (isLegacyIOS) {
-        var directM3u8 = '/api/live/' + encodeURIComponent(ch.id) + '.m3u8'
+        var useLan = (typeof forceLanHttp === 'boolean') ? forceLanHttp : (isHttpsPage && iosMajor <= 9);
+        usedLanOriginOnLastTry = useLan;
+        var mediaOrigin = useLan ? LAN_HTTP_ORIGIN : '';
+        var directM3u8 = mediaOrigin + '/api/live/' + encodeURIComponent(ch.id) + '.m3u8'
           + '?quality=' + encodeURIComponent(currentQuality)
           + (isLowCodecDevice ? '&lowcodec=1' : '')
           + '&_t=' + (new Date().getTime());

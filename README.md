@@ -1,7 +1,12 @@
 # TVdda (실시간 TV & 라디오 웹앱)
 
 별도 앱 설치 없이 웹 브라우저 및 홈 화면 웹앱(PWA)으로 국내 지상파·케이블 TV 및 라디오를 실시간 시청할 수 있는 경량 스트리밍 웹앱입니다.  
-**iPad 1세대(iOS 5.1.1 Safari)**부터 최신 **iOS / iPadOS / Android / PC**까지 전 기기에서 원활하게 동작하도록 설계되었습니다.
+**iPad 1세대(iOS 5.1.1 Safari)** · **iPad mini 1세대(iOS 9.3.5)** 부터 최신 **iOS / iPadOS / Android / PC**까지 전 기기에서 원활하게 동작하도록 설계되었습니다.
+
+## 접속 주소 (QNAP NAS 단독 기준)
+- **고정 외부 접속 (HTTPS / 인터넷 어디서나)**: `https://ddaroqnap.taila3e79a.ts.net/` (또는 `/tvdda`)
+- **Tailscale 사설망 접속**: `http://100.113.126.77:18080`
+- **내부망 (같은 Wi-Fi / iPad 1세대 · iPad mini 1 권장)**: `http://192.168.0.23:18080`
 
 ## 주요 특징
 
