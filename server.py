@@ -628,6 +628,8 @@ class ReliableThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class TVwaHandler(SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=PUBLIC_DIR, **kwargs)
 
@@ -651,9 +653,49 @@ class TVwaHandler(SimpleHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             pass
 
+    def do_HEAD(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path in ("/", "/index.html"):
+            idx_path = os.path.join(PUBLIC_DIR, "index.html")
+            body_len = os.path.getsize(idx_path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(body_len))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            return
+
+        if path.startswith("/api/live/"):
+            return self.handle_live_entry(parsed, head_only=True)
+
+        if path.startswith("/api/tc/"):
+            return self.handle_transcode_file(path, head_only=True)
+
+        if path == "/api/hls" or path.startswith("/api/hls/"):
+            return self.handle_hls_proxy(parsed, head_only=True)
+
+        return super().do_HEAD()
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if path in ("/", "/index.html"):
+            idx_path = os.path.join(PUBLIC_DIR, "index.html")
+            with open(idx_path, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path.startswith("/api/live/"):
+            return self.handle_live_entry(parsed, head_only=False)
 
         if path == "/api/health":
             self.send_json(
@@ -751,7 +793,70 @@ class TVwaHandler(SimpleHTTPRequestHandler):
 
         super().do_GET()
 
-    def handle_transcode_file(self, path):
+    def handle_live_entry(self, parsed, head_only=False):
+        """Direct synchronous M3U8 endpoint (/api/live/<channel_id>.m3u8?quality=270p)
+        so iPad 1 (iOS 5.1.1 Safari) can set video.src + video.play() directly inside onclick without XHR!"""
+        m = re.match(r"^/api/live/([a-zA-Z0-9_-]+)\.m3u8$", parsed.path)
+        if not m:
+            self.send_error(404, "Invalid live channel path")
+            return
+        ch_id = m.group(1)
+        ch = CHANNEL_MAP.get(ch_id)
+        if not ch:
+            self.send_error(404, "Channel not found")
+            return
+
+        query = urllib.parse.parse_qs(parsed.query)
+        quality = query.get("quality", ["auto"])[0]
+        ua = self.headers.get("User-Agent", "")
+        low_codec = (query.get("lowcodec", [""])[0] == "1") or is_low_codec_device(ua)
+
+        if quality == "auto":
+            eff_quality = "270p" if low_codec else "source"
+        elif quality in ("270p", "360p", "source"):
+            eff_quality = quality
+        else:
+            eff_quality = "270p" if low_codec else "source"
+
+        try:
+            if eff_quality in TRANSCODE_PROFILES and not is_radio_channel(ch) and has_ffmpeg():
+                if head_only:
+                    # Return instant 200 OK on QuickTime HEAD probe without blocking!
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    return
+                sess = TRANSCODER.get_or_start(ch_id, eff_quality, self.client_address[0])
+                target = f"/api/tc/{sess.key}/index.m3u8"
+            else:
+                if head_only:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    return
+                raw_url = resolve_stream(ch_id, legacy=low_codec)
+                if not raw_url:
+                    self.send_error(404, "Stream unavailable")
+                    return
+                target = encode_proxy_url(raw_url, "playlist.m3u8")
+
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+        except Exception as e:
+            try:
+                self.send_error(502, f"Live stream error: {e}")
+            except Exception:
+                pass
+
+    def handle_transcode_file(self, path, head_only=False):
         # Format: /api/tc/<session_key>/<filename>
         parts = path.strip("/").split("/")
         if len(parts) != 4:
@@ -782,8 +887,7 @@ class TVwaHandler(SimpleHTTPRequestHandler):
             return
 
         try:
-            with open(file_path, "rb") as f:
-                data = f.read()
+            total = os.path.getsize(file_path)
             if filename.endswith(".m3u8"):
                 ctype = "application/vnd.apple.mpegurl"
                 cache = "no-store, no-cache, must-revalidate"
@@ -791,13 +895,40 @@ class TVwaHandler(SimpleHTTPRequestHandler):
                 ctype = "video/MP2T"
                 cache = "public, max-age=20"
 
-            self.send_response(200)
+            client_range = self.headers.get("Range", "")
+            start = 0
+            end = max(0, total - 1)
+            status = 200
+            if client_range and client_range.startswith("bytes=") and not filename.endswith(".m3u8") and total > 0:
+                m_rng = re.match(r"bytes=(\d*)-(\d*)", client_range)
+                if m_rng:
+                    s_str, e_str = m_rng.groups()
+                    if s_str:
+                        start = min(int(s_str), total - 1)
+                    if e_str:
+                        end = min(int(e_str), total - 1)
+                    if start <= end:
+                        status = 206
+
+            length = (end - start + 1) if total > 0 else 0
+            self.send_response(status)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Accept-Ranges", "bytes")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(length))
             self.send_header("Cache-Control", cache)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
-            self.wfile.write(data)
+
+            if head_only or length <= 0:
+                return
+
+            with open(file_path, "rb") as f:
+                if start > 0:
+                    f.seek(start)
+                self.wfile.write(f.read(length))
+            self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             pass
         except Exception as e:
@@ -806,7 +937,7 @@ class TVwaHandler(SimpleHTTPRequestHandler):
             except Exception:
                 pass
 
-    def handle_hls_proxy(self, parsed):
+    def handle_hls_proxy(self, parsed, head_only=False):
         query = urllib.parse.parse_qs(parsed.query)
         b64 = query.get("u", [""])[0]
         if not b64:
@@ -825,9 +956,31 @@ class TVwaHandler(SimpleHTTPRequestHandler):
             return
 
         headers = upstream_headers_for(target_url)
+        client_range = self.headers.get("Range")
+        if client_range and not head_only:
+            headers["Range"] = client_range
         req = urllib.request.Request(target_url, headers=headers)
 
         try:
+            if head_only:
+                url_path = urllib.parse.urlparse(target_url).path.lower()
+                if url_path.endswith(".m3u8") or parsed.path.endswith(".m3u8"):
+                    out_ctype = "application/vnd.apple.mpegurl"
+                elif parsed.path.endswith("key.bin"):
+                    out_ctype = "application/octet-stream"
+                elif url_path.endswith(".ts") or parsed.path.endswith(".ts"):
+                    out_ctype = "video/MP2T"
+                elif url_path.endswith(".aac") or parsed.path.endswith(".aac"):
+                    out_ctype = "audio/aac"
+                else:
+                    out_ctype = "application/octet-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", out_ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                return
+
             with urllib.request.urlopen(req, timeout=10) as up:
                 ctype = (up.headers.get("Content-Type") or "").lower()
                 url_path = urllib.parse.urlparse(target_url).path.lower()
@@ -869,20 +1022,33 @@ class TVwaHandler(SimpleHTTPRequestHandler):
                 else:
                     out_ctype = ctype or "application/octet-stream"
 
-                self.send_response(200)
-                self.send_header("Content-Type", out_ctype)
+                status = getattr(up, "status", 200)
                 clen = up.headers.get("Content-Length")
-                if clen:
-                    self.send_header("Content-Length", clen)
+                crange = up.headers.get("Content-Range")
+                buffered_body = None
+                if not clen:
+                    buffered_body = up.read()
+                    clen = str(len(buffered_body))
+
+                self.send_response(status)
+                self.send_header("Content-Type", out_ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", clen)
+                if crange:
+                    self.send_header("Content-Range", crange)
                 self.send_header("Cache-Control", "public, max-age=30")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
 
-                while True:
-                    chunk = up.read(65536)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
+                if buffered_body is not None:
+                    self.wfile.write(buffered_body)
+                else:
+                    while True:
+                        chunk = up.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                self.wfile.flush()
 
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
             pass

@@ -676,6 +676,14 @@
       setOverlay(false);
     }, false);
 
+    player.addEventListener('timeupdate', function() {
+      if (player.currentTime > 0) {
+        isSwitching = false;
+        if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
+        setOverlay(false);
+      }
+    }, false);
+
     player.addEventListener('error', function() {
       if (!currentChannel || isSwitching) return;
       if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
@@ -816,16 +824,41 @@
         player.pause();
       } catch (e) {}
 
-      // Important for older iOS Safari: unlock media element during direct user tap gesture
-      // (Avoid removeAttribute('src') before load() — iOS 5 Safari fires MEDIA_ERR_SRC_NOT_SUPPORTED on empty load!)
-      if (fromUserGesture && isLegacyIOS) {
-        try { player.load(); } catch (e) {}
-      }
-
       var subStatus = (currentQuality === 'source' || ch.category === '라디오')
         ? '스트림 주소를 준비하고 있습니다.'
         : '서버에서 ' + currentQuality + ' 경량 스트림으로 실시간 변환 중... (약 2초)';
       setOverlay(true, true, ch.name + ' 연결 중...', subStatus, false);
+
+      // CRITICAL FOR iPad 1 (iOS 5.1.1 Safari):
+      // iOS 5 strictly rejects player.play() called asynchronously inside an XHR callback, AND calling
+      // player.load() with empty src poisons the element with MEDIA_ERR_SRC_NOT_SUPPORTED.
+      // Instead, point player.src directly to synchronous /api/live/<id>.m3u8 and call play() right inside onclick!
+      if (isLegacyIOS) {
+        var directM3u8 = '/api/live/' + encodeURIComponent(ch.id) + '.m3u8'
+          + '?quality=' + encodeURIComponent(currentQuality)
+          + (isLowCodecDevice ? '&lowcodec=1' : '')
+          + '&_t=' + (new Date().getTime());
+        isSwitching = false;
+        player.src = directM3u8;
+        try { player.load(); } catch (e1) {}
+        try { player.play(); } catch (e2) {}
+
+        loadTimer = setTimeout(function() {
+          if (reqId !== activeReqId) return;
+          if (player.paused && !(player.readyState >= 2 && player.currentTime > 0)) {
+            setOverlay(
+              true,
+              false,
+              ch.name + ' 재생 준비 완료',
+              '자동 시작되지 않으면 아래 재생 버튼을 한 번 터치하세요.',
+              true
+            );
+          } else {
+            setOverlay(false);
+          }
+        }, 7500);
+        return;
+      }
 
       var apiUrl = '/api/stream?id=' + encodeURIComponent(ch.id)
         + '&quality=' + encodeURIComponent(currentQuality)
